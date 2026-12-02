@@ -30,21 +30,26 @@ def assigned_dispatcher(identity, trip):
         deny()
 
 
-def overlaps(cx, trip, worker_driver, worker_escort, vehicle):
+def overlaps(cx, trip, worker_driver, worker_escort, vehicle, *, include_same_trip=False, exclude_plan=None):
+    clause = "" if include_same_trip else "AND p.trip<>?"
+    args = [] if include_same_trip else [trip["code"]]
+    if exclude_plan is not None:
+        clause += " AND p.code<>?"
+        args.append(exclude_plan)
     return cx.execute(
-        """SELECT t.code FROM plans p JOIN trips t ON t.current_plan=p.code
-           WHERE p.closed_at IS NULL AND t.code<>?
+        f"""SELECT t.code FROM plans p JOIN trips t ON t.code=p.trip
+           WHERE p.closed_at IS NULL {clause}
              AND (
                  (t.window_start<? AND t.window_end>?)
                  OR t.stage='in_care'
              )
              AND (p.driver=? OR p.escort=? OR p.vehicle=?) LIMIT 1""",
-        (trip["code"], trip["window_end"], trip["window_start"], worker_driver, worker_escort, vehicle),
+        (trip["window_end"], trip["window_start"], *args, worker_driver, worker_escort, vehicle),
     ).fetchone() is not None
 
 
-def resources_for(cx, trip, now, driver, escort, vehicle, *, refresh=False):
-    expected = trip["carrier"]
+def resources_for(cx, trip, now, driver, escort, vehicle, *, refresh=False, carrier=None, relay=False):
+    expected = carrier or trip["carrier"]
     if not now < trip["window_end"] and not refresh:
         clash("trip_window_ended", "计划窗口已经结束")
     at = now if refresh else max(now, trip["window_start"])
@@ -56,14 +61,15 @@ def resources_for(cx, trip, now, driver, escort, vehicle, *, refresh=False):
     unit, unit_cert = registry.operational_vehicle(
         cx, vehicle, expected, at, stop, json.loads(trip["equipment"]),
     )
-    if overlaps(cx, trip, driver, escort, vehicle):
+    if overlaps(cx, trip, driver, escort, vehicle, include_same_trip=relay):
         clash("resource_reserved", "人员或车辆已有重叠派遣或正在照护")
     return first, first_cert, second, second_cert, unit, unit_cert
 
 
-def create_plan(cx, now, identity, trip, code, names, *, refresh):
+def create_plan(cx, now, identity, trip, code, names, *, refresh, relay=None, stage=None):
     driver, drive_cert, escort, escort_cert, vehicle, vehicle_cert = resources_for(
-        cx, trip, now, *names, refresh=refresh,
+        cx, trip, now, *names, refresh=refresh, carrier=relay["to_carrier"] if relay else None,
+        relay=relay is not None,
     )
     if cx.execute("SELECT 1 FROM plans WHERE code=?", (code,)).fetchone():
         clash("plan_exists", "派遣编号已存在")
@@ -76,7 +82,7 @@ def create_plan(cx, now, identity, trip, code, names, *, refresh):
          escort["code"], escort_cert["code"], escort["epoch"], vehicle["code"], vehicle_cert["code"],
          vehicle["epoch"], now),
     )
-    next_stage = "in_care" if refresh else "assigned"
+    next_stage = stage or ("in_care" if refresh else "assigned")
     cx.execute(
         """UPDATE trips SET current_plan=?,stage=?,version=version+1,changed_at=?,
                   suspended=?,suspend_reason=? WHERE code=?""",
@@ -105,6 +111,8 @@ def refresh_in_care(cx, now, identity, data):
     orders.has_version(trip, data["version"])
     if trip["stage"] != "in_care":
         clash("no_custody", "此操作仅适用于已由承运方照护的转运")
+    if _active_relay(cx, trip["code"]) is not None:
+        clash("relay_in_progress", "本转运正在办理接替，不能再核验原组")
     for code in orders.participant_orgs(trip):
         registry.employer(cx, code)
     orders.validate_receiver(cx, trip["destination"], trip["receiver"], now, max(now + 1, trip["window_end"]))
@@ -113,11 +121,11 @@ def refresh_in_care(cx, now, identity, data):
     return create_plan(cx, now, identity, trip, identifier(data["plan"], "派遣编号"), names, refresh=True)
 
 
-def credential_matches(cx, at, plan_row, key):
-    person = registry.worker_at(cx, plan_row[key], at)
+def credential_matches(cx, at, current, key):
+    person = registry.worker_at(cx, current[key], at)
     return bool(
-        registry.active_worker(person) and person["role"] == key and person["epoch"] == plan_row[f"{key}_epoch"]
-        and registry.held_certificate(cx, "worker", plan_row[f"{key}_certificate"], person["code"], at)
+        registry.active_worker(person) and person["role"] == key and person["epoch"] == current[f"{key}_epoch"]
+        and registry.held_certificate(cx, "worker", current[f"{key}_certificate"], person["code"], at)
     )
 
 
@@ -147,15 +155,28 @@ def stable_acknowledgments(cx, now, current):
 def affirm(cx, now, identity, data):
     obj(data, required=("trip", "plan"))
     trip = orders.fetch(cx, data["trip"])
-    current = current_plan(cx, trip)
-    if current["code"] != identifier(data["plan"], "派遣编号"):
-        clash("plan_changed", "派遣编号已变更")
+    code = identifier(data["plan"], "派遣编号")
+    return affirm_plan(cx, now, identity, trip, code)
+
+
+def affirm_plan(cx, now, identity, trip, code):
+    relay = _active_relay(cx, trip["code"])
+    candidate = relay is not None and relay["plan"] == code and relay["state"] in {"assigned", "ready"}
+    if candidate:
+        current = plan(cx, code)
+        if current["closed_at"] is not None:
+            clash("plan_closed", "候选派遣已结束")
+    else:
+        current = current_plan(cx, trip)
+        if current["code"] != code:
+            clash("plan_changed", "派遣编号已变更")
     if identity.role not in {"driver", "escort"} or current[identity.role] != identity.worker:
         deny()
     reason = qualifications(cx, now, current)
     if reason or identity.certificate != current[f"{identity.role}_certificate"]:
         clash("plan_qualification_changed", "派遣资格已变化，请联系调度重新核验")
-    if trip["stage"] not in {"assigned", "ready", "in_care"}:
+    permitted = ("in_care",) if candidate else (("assigned", "ready", "in_care") if relay is None else ("in_care",))
+    if trip["stage"] not in permitted:
         clash("stage_locked", "当前阶段不能确认到岗")
     already = next(
         (row for row in stable_acknowledgments(cx, now, current) if row["worker"] == identity.worker), None,
@@ -167,10 +188,19 @@ def affirm(cx, now, identity, data):
                SET certificate=excluded.certificate,badge=excluded.badge,affirmed_at=excluded.affirmed_at""",
             (current["code"], identity.worker, identity.certificate, identity.badge, now),
         )
+        audience = orders.participant_orgs(trip) if relay is None else relay_parties(trip, relay)
         ledger.append(cx, now, "crew_affirmed", identity.worker, current["code"], trip=trip["code"],
-                      audience=(trip["sender"], trip["carrier"]), facts={"role": identity.role})
+                      audience=audience, facts={"role": identity.role})
     count = len(stable_acknowledgments(cx, now, current))
-    if count == 2 and (trip["stage"] == "assigned" or trip["suspend_reason"] == "awaiting_crew"):
+    if candidate:
+        if count == 2 and relay["state"] in {"confirmed", "assigned"}:
+            cx.execute(
+                "UPDATE relays SET state='ready',changed_at=? WHERE code=?",
+                (now, relay["code"]),
+            )
+            ledger.append(cx, now, "relay_ready", identity.worker, relay["code"], trip=trip["code"],
+                          audience=relay_parties(trip, relay), facts={"plan": current["code"]})
+    elif relay is None and count == 2 and (trip["stage"] == "assigned" or trip["suspend_reason"] == "awaiting_crew"):
         next_stage = "ready" if trip["stage"] == "assigned" else "in_care"
         cx.execute(
             """UPDATE trips SET stage=?,suspended=0,suspend_reason=NULL,version=version+1,changed_at=?
@@ -181,7 +211,20 @@ def affirm(cx, now, identity, data):
                       audience=orders.participant_orgs(trip), facts={"version": trip["version"] + 1})
     row = orders.fetch(cx, trip["code"])
     return {"trip": row["code"], "plan": current["code"], "stage": row["stage"],
-            "version": row["version"], "valid_confirmations": count, "suspended": bool(row["suspended"])}
+            "version": row["version"], "valid_confirmations": count, "suspended": bool(row["suspended"]),
+            "relay": relay["code"] if relay else None, "relay_state": relay["state"] if relay else None}
+
+
+def _active_relay(cx, trip_code):
+    return cx.execute(
+        """SELECT * FROM relays WHERE trip=? AND state IN ('proposed','confirmed','assigned','ready')
+           ORDER BY created_at DESC LIMIT 1""",
+        (trip_code,),
+    ).fetchone()
+
+
+def relay_parties(trip, relay):
+    return trip["sender"], relay["from_carrier"], relay["to_carrier"], trip["destination"]
 
 
 def occupied_now(cx, trip, current):

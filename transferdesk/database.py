@@ -6,7 +6,7 @@ import sqlite3
 
 from .contract import Fault
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = """
 CREATE TABLE employers(
     code TEXT PRIMARY KEY,
@@ -116,6 +116,25 @@ CREATE INDEX plans_busy_driver ON plans(driver,closed_at);
 CREATE INDEX plans_busy_escort ON plans(escort,closed_at);
 CREATE INDEX plans_busy_vehicle ON plans(vehicle,closed_at);
 CREATE INDEX plans_trip_idx ON plans(trip,issued_at);
+CREATE TABLE relays(
+    code TEXT PRIMARY KEY,
+    trip TEXT NOT NULL REFERENCES trips(code),
+    from_carrier TEXT NOT NULL REFERENCES employers(code),
+    to_carrier TEXT NOT NULL REFERENCES employers(code),
+    proposed_by TEXT NOT NULL REFERENCES workers(code),
+    from_plan TEXT NOT NULL REFERENCES plans(code),
+    plan TEXT REFERENCES plans(code),
+    location TEXT,
+    state TEXT NOT NULL CHECK(state IN ('proposed','confirmed','assigned','ready','completed','canceled')),
+    created_at INTEGER NOT NULL,
+    confirmed_at INTEGER,
+    canceled_at INTEGER,
+    changed_at INTEGER NOT NULL,
+    reason TEXT
+);
+CREATE INDEX relays_trip_idx ON relays(trip,created_at);
+CREATE UNIQUE INDEX relay_one_active ON relays(trip)
+    WHERE state IN ('proposed','confirmed','assigned','ready');
 CREATE TABLE acknowledgments(
     plan TEXT NOT NULL REFERENCES plans(code),
     worker TEXT NOT NULL REFERENCES workers(code),
@@ -128,7 +147,8 @@ CREATE TABLE ceremonies(
     code TEXT PRIMARY KEY,
     trip TEXT NOT NULL REFERENCES trips(code),
     plan TEXT NOT NULL REFERENCES plans(code),
-    stage TEXT NOT NULL CHECK(stage IN ('pickup','arrival')),
+    stage TEXT NOT NULL CHECK(stage IN ('pickup','arrival','relay')),
+    location TEXT,
     trip_version INTEGER NOT NULL,
     starter TEXT NOT NULL REFERENCES workers(code),
     starter_org TEXT NOT NULL REFERENCES employers(code),
@@ -148,7 +168,7 @@ CREATE TABLE custody_receipts(
     ceremony TEXT NOT NULL UNIQUE REFERENCES ceremonies(code),
     trip TEXT NOT NULL REFERENCES trips(code),
     plan TEXT NOT NULL REFERENCES plans(code),
-    stage TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK(stage IN ('pickup','arrival','relay')),
     first_worker TEXT NOT NULL REFERENCES workers(code),
     first_badge TEXT NOT NULL REFERENCES badges(code),
     first_certificate TEXT NOT NULL REFERENCES worker_certificates(code),
@@ -162,9 +182,10 @@ CREATE TABLE custody_receipts(
     to_employer TEXT NOT NULL REFERENCES employers(code),
     old_version INTEGER NOT NULL,
     new_version INTEGER NOT NULL,
-    transferred_at INTEGER NOT NULL,
-    UNIQUE(trip,stage)
+    transferred_at INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX receipt_one_pickup ON custody_receipts(trip) WHERE stage='pickup';
+CREATE UNIQUE INDEX receipt_one_arrival ON custody_receipts(trip) WHERE stage='arrival';
 CREATE INDEX custody_receipt_trip_idx ON custody_receipts(trip,seq);
 CREATE TABLE events(
     seq INTEGER PRIMARY KEY,
